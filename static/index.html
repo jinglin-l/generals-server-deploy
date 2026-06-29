@@ -1,0 +1,451 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>generals.io — vs agi</title>
+  <style>
+    :root {
+      --bg: #141414;
+      --fg: #eaeaea;
+      --dim: #888;
+      --panel: #1d1d1d;
+      --border: #2a2a2a;
+    }
+    html, body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--fg);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      height: 100%;
+    }
+    body {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 14px;
+      box-sizing: border-box;
+    }
+    #stats {
+      display: grid;
+      grid-template-columns: 1fr 1fr 1fr;
+      width: 100%;
+      max-width: 900px;
+      border: 1px solid var(--border);
+      margin-bottom: 10px;
+      background: var(--panel);
+    }
+    #stats > div {
+      padding: 6px 10px;
+      border-right: 1px solid var(--border);
+    }
+    #stats > div:last-child { border-right: none; }
+    #stats .head { background: #222; font-weight: bold; }
+    #stats .you { background: #3850e0; color: #fff; }
+    #stats .model { background: #dc3030; color: #fff; }
+    #board { image-rendering: pixelated; border: 1px solid var(--border); cursor: pointer; }
+    #hud {
+      width: 100%; max-width: 900px; padding: 8px 4px; color: var(--dim);
+      font-size: 13px; display: flex; justify-content: space-between;
+    }
+    #status { color: var(--fg); }
+    #controls {
+      margin-top: 6px; color: var(--dim); font-size: 12px; text-align: center;
+      max-width: 900px;
+    }
+    button {
+      background: #2a2a2a; color: var(--fg); border: 1px solid #3a3a3a;
+      padding: 4px 10px; font-family: inherit; cursor: pointer; border-radius: 3px;
+    }
+    button:hover { background: #3a3a3a; }
+  </style>
+</head>
+<body>
+  <div id="stats">
+    <div class="head">player</div>
+    <div class="head">army</div>
+    <div class="head">land</div>
+    <div class="you">you</div><div class="you" id="you-army">0</div><div class="you" id="you-land">0</div>
+    <div class="model">agi</div><div class="model" id="model-army">0</div><div class="model" id="model-land">0</div>
+  </div>
+
+  <canvas id="board" width="800" height="800" tabindex="0"></canvas>
+
+  <div id="hud">
+    <div id="status">connecting…</div>
+    <div>
+      <span id="turn">turn —</span>
+      &nbsp;|&nbsp;
+      <span id="queue">queue: 0</span>
+      &nbsp;|&nbsp;
+      <button id="restart">restart</button>
+    </div>
+  </div>
+
+  <div id="controls">
+    arrows / wasd — queue a move &nbsp;·&nbsp; shift+dir — split (send half) &nbsp;·&nbsp;
+    click — move cursor &nbsp;·&nbsp; backspace — drop last &nbsp;·&nbsp; q — clear queue &nbsp;·&nbsp; r — new game
+  </div>
+
+<script>
+const TERRAIN = { PAD: 0, UNK: 1, EMPTY: 2, MOUNT: 3, CITY: 4, KING: 5 };
+const COLORS = {
+  pad:     "#141414",
+  empty:   "#dcdcdc",
+  fog:     "#666666",
+  mount:   "#b5b5b5",
+  mountFg: "#5a5a5a",
+  unk:     "#3f3f3f",
+  city:    "#565656",
+  iconOnOwned: "#3a3a3a",
+  crown:   "#ffd700",
+  grid:    "#0a0a0a",
+  text:    "#ffffff",
+  cursor:  "#ffcc00",
+  queue:   "rgba(255, 224, 68, 0.35)",
+  moveHuman: "#55aaff",
+  moveModel: "#ff5555",
+};
+const PLAYER_COLORS = ["#3850e0", "#dc3030"];  // p1=you, p2=agi
+
+const canvas = document.getElementById("board");
+const ctx = canvas.getContext("2d");
+canvas.focus();
+canvas.addEventListener("click", () => canvas.focus());
+
+let sid = null;
+let state = null;
+let cell = 24;
+let pollTimer = null;
+let lastTurnSeen = -1;
+// Replay mode: populated when the game ends.
+let replayMode = false;
+let snapshots = null;
+let replayIdx = 0;
+let replayResult = null;
+
+async function post(path, body) {
+  const r = await fetch(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: body ? JSON.stringify(body) : null,
+  });
+  return r.json();
+}
+async function get(path) {
+  const r = await fetch(path);
+  if (!r.ok) return null;
+  return r.json();
+}
+
+async function newGame() {
+  replayMode = false;
+  snapshots = null;
+  replayIdx = 0;
+  replayResult = null;
+  const res = await post("/new");
+  sid = res.session_id;
+  state = res.state;
+  sizeCanvas();
+  render();
+  setStatus("new game");
+  if (pollTimer) clearInterval(pollTimer);
+  pollTimer = setInterval(poll, 200);
+}
+
+async function poll() {
+  if (!sid || replayMode) return;
+  const s = await get(`/state/${sid}`);
+  if (!s) return;
+  state = s;
+  render();
+  if (s.result) {
+    clearInterval(pollTimer);
+    pollTimer = null;
+    // Give the final frame a moment, then flip to replay mode.
+    setTimeout(enterReplay, 700);
+  }
+  lastTurnSeen = s.turn;
+}
+
+async function enterReplay() {
+  const data = await get(`/replay/${sid}`);
+  if (!data || !data.snapshots || data.snapshots.length === 0) return;
+  replayMode = true;
+  snapshots = data.snapshots;
+  replayResult = data.result;
+  replayIdx = snapshots.length - 1;  // jump to the final frame
+  renderReplay();
+}
+
+function renderReplay() {
+  const snap = snapshots[replayIdx];
+  // Synthesize a state-shaped object. No fog, no queue, no cursor.
+  const n = snap.terrain.length;
+  const fog = new Array(n).fill(0);
+  state = {
+    turn: snap.turn,
+    map_width: snap.map_width,
+    map_height: snap.map_height,
+    terrain: snap.terrain,
+    ownership: snap.ownership,
+    troops: snap.troops,
+    fog,
+    queue: [],
+    last_human_move: snap.last_human_move,
+    last_model_move: snap.last_model_move,
+    cursor: null,
+    stats: snap.stats,
+    result: replayResult,
+  };
+  render();
+  const verdict = replayResult === "win" ? "you won" : replayResult === "loss" ? "agi won" : "";
+  setStatus(`replay ${replayIdx}/${snapshots.length - 1}  ·  ${verdict}  ·  ←/→ step, home/end jump, r new game`);
+}
+
+function sizeCanvas() {
+  const w = state.map_width, h = state.map_height;
+  cell = Math.max(16, Math.min(36, Math.floor(900 / Math.max(w, h))));
+  canvas.width = w * cell;
+  canvas.height = h * cell;
+}
+
+function setStatus(msg) {
+  document.getElementById("status").textContent = msg;
+}
+
+function tileBg(t, owner, fog) {
+  if (t === TERRAIN.PAD) return COLORS.pad;
+  if (owner > 0) return PLAYER_COLORS[owner - 1] || "#888";
+  if (fog) {
+    if (t === TERRAIN.UNK) return COLORS.unk;
+    return COLORS.fog;
+  }
+  if (t === TERRAIN.MOUNT) return COLORS.mount;
+  if (t === TERRAIN.UNK) return COLORS.unk;
+  if (t === TERRAIN.CITY) return COLORS.city;
+  if (t === TERRAIN.KING) return COLORS.city;
+  return COLORS.empty;
+}
+
+function drawMountain(x, y, s, color) {
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.moveTo(x + s*0.15, y + s*0.8);
+  ctx.lineTo(x + s*0.4, y + s*0.3);
+  ctx.lineTo(x + s*0.55, y + s*0.55);
+  ctx.lineTo(x + s*0.7, y + s*0.35);
+  ctx.lineTo(x + s*0.85, y + s*0.8);
+  ctx.closePath();
+  ctx.fill();
+}
+function drawCity(x, y, s, color) {
+  ctx.fillStyle = color;
+  const w = s * 0.55, h = s * 0.4;
+  const px = x + (s - w) / 2, py = y + (s - h) / 2;
+  ctx.fillRect(px, py, w, h);
+  const crenW = w / 5;
+  for (let i = 0; i < 3; i++) {
+    ctx.fillRect(px + i * 2 * crenW, py - crenW, crenW, crenW);
+  }
+}
+function drawCrown(x, y, s, color) {
+  ctx.fillStyle = color;
+  const cx = x + s/2, cy = y + s/2;
+  const w = s * 0.6, h = s * 0.45;
+  ctx.beginPath();
+  ctx.moveTo(cx - w/2, cy + h/2);
+  ctx.lineTo(cx - w/2, cy - h/4);
+  ctx.lineTo(cx - w/4, cy + h/8);
+  ctx.lineTo(cx,       cy - h/2);
+  ctx.lineTo(cx + w/4, cy + h/8);
+  ctx.lineTo(cx + w/2, cy - h/4);
+  ctx.lineTo(cx + w/2, cy + h/2);
+  ctx.closePath();
+  ctx.fill();
+}
+
+function drawArrowGlyph(x, y, s, dir, color) {
+  ctx.fillStyle = color;
+  const cx = x + s/2, cy = y + s/4;
+  const w = Math.max(3, s/6), h = Math.max(3, s/5);
+  ctx.beginPath();
+  if (dir === 0)      { ctx.moveTo(cx, cy - h); ctx.lineTo(cx - w, cy + h/2); ctx.lineTo(cx + w, cy + h/2); }
+  else if (dir === 1) { ctx.moveTo(cx, cy + h); ctx.lineTo(cx - w, cy - h/2); ctx.lineTo(cx + w, cy - h/2); }
+  else if (dir === 2) { ctx.moveTo(cx - w, cy); ctx.lineTo(cx + w/2, cy - h); ctx.lineTo(cx + w/2, cy + h); }
+  else                { ctx.moveTo(cx + w, cy); ctx.lineTo(cx - w/2, cy - h); ctx.lineTo(cx - w/2, cy + h); }
+  ctx.closePath();
+  ctx.fill();
+}
+
+function drawMoveArrow(start, end, color) {
+  const w = state.map_width;
+  const sr = Math.floor(start / w), sc = start % w;
+  const er = Math.floor(end / w),   ec = end % w;
+  const x1 = sc * cell + cell/2, y1 = sr * cell + cell/2;
+  const x2 = ec * cell + cell/2, y2 = er * cell + cell/2;
+  ctx.strokeStyle = color; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
+  const ang = Math.atan2(y2 - y1, x2 - x1);
+  const hl = cell / 3;
+  for (const off of [2.5, -2.5]) {
+    ctx.beginPath(); ctx.moveTo(x2, y2);
+    ctx.lineTo(x2 - hl * Math.cos(ang + off * 0.3), y2 - hl * Math.sin(ang + off * 0.3));
+    ctx.stroke();
+  }
+}
+
+function render() {
+  if (!state) return;
+  const { map_width: w, map_height: h, terrain, ownership, troops, fog } = state;
+  ctx.fillStyle = COLORS.pad;
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.font = `bold ${Math.floor(cell * 0.42)}px ui-monospace`;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+
+  const queueByCell = {};
+  for (const [src, dir, _is50] of state.queue || []) {
+    queueByCell[src[0] * w + src[1]] = dir;
+  }
+
+  for (let r = 0; r < h; r++) {
+    for (let c = 0; c < w; c++) {
+      const idx = r * w + c;
+      const t = terrain[idx], own = ownership[idx], tr = troops[idx], fg = fog[idx];
+      const x = c * cell, y = r * cell;
+
+      ctx.fillStyle = tileBg(t, own, fg);
+      ctx.fillRect(x, y, cell, cell);
+      ctx.strokeStyle = COLORS.grid; ctx.lineWidth = 1;
+      ctx.strokeRect(x + 0.5, y + 0.5, cell - 1, cell - 1);
+
+      // Terrain glyphs
+      if (fg && t === TERRAIN.UNK) {
+        // Render as '?' on the dark obstacle.
+        ctx.fillStyle = "#cfcfcf";
+        ctx.fillText("?", x + cell/2, y + cell/2);
+        continue;
+      }
+      if (!fg) {
+        if (t === TERRAIN.MOUNT) drawMountain(x, y, cell, COLORS.mountFg);
+        else if (t === TERRAIN.CITY) drawCity(x, y, cell, own > 0 ? COLORS.iconOnOwned : "#2e2e2e");
+        else if (t === TERRAIN.KING) drawCrown(x, y, cell, COLORS.crown);
+      }
+
+      // Queued-move overlay
+      const qd = queueByCell[idx];
+      if (qd !== undefined) {
+        ctx.fillStyle = COLORS.queue;
+        ctx.fillRect(x, y, cell, cell);
+        drawArrowGlyph(x, y, cell, qd, "#ffb030");
+      }
+
+      // Troop count
+      if (t !== TERRAIN.PAD && tr > 0 && !fg) {
+        ctx.fillStyle = COLORS.text;
+        const ty = (t === TERRAIN.KING || t === TERRAIN.CITY || qd !== undefined)
+                     ? y + cell - cell * 0.22
+                     : y + cell / 2;
+        ctx.fillText(String(tr), x + cell/2, ty);
+      }
+    }
+  }
+
+  // Last moves. The model's arrow is hidden during play (fog of war); only
+  // shown in replay mode where everything is revealed.
+  if (state.last_human_move) drawMoveArrow(state.last_human_move.start, state.last_human_move.end, COLORS.moveHuman);
+  if (replayMode && state.last_model_move) drawMoveArrow(state.last_model_move.start, state.last_model_move.end, COLORS.moveModel);
+
+  // Cursor
+  if (state.cursor) {
+    const [r, c] = state.cursor;
+    ctx.strokeStyle = COLORS.cursor; ctx.lineWidth = 3;
+    ctx.strokeRect(c * cell + 1.5, r * cell + 1.5, cell - 3, cell - 3);
+  }
+
+  // Stats
+  document.getElementById("you-army").textContent = state.stats.you.army;
+  document.getElementById("you-land").textContent = state.stats.you.land;
+  document.getElementById("model-army").textContent = state.stats.model.army;
+  document.getElementById("model-land").textContent = state.stats.model.land;
+  const t = state.turn;
+  const turnLabel = `${Math.floor((t + 1) / 2)}${t % 2 === 0 ? "." : ""}`;
+  document.getElementById("turn").textContent = `turn ${turnLabel}`;
+  document.getElementById("queue").textContent = `queue: ${(state.queue || []).length}`;
+}
+
+function dirFromKey(e) {
+  const k = e.key.toLowerCase();
+  if (k === "arrowup" || k === "w") return 0;
+  if (k === "arrowdown" || k === "s") return 1;
+  if (k === "arrowleft" || k === "a") return 2;
+  if (k === "arrowright" || k === "d") return 3;
+  return null;
+}
+
+document.addEventListener("keydown", async (e) => {
+  if (!sid) return;
+  if (e.key === "Escape") return;
+
+  if (replayMode) {
+    // Arrow keys / WASD / home / end scrub through the replay.
+    const k = e.key.toLowerCase();
+    if (k === "arrowleft" || k === "a") {
+      e.preventDefault();
+      replayIdx = Math.max(0, replayIdx - 1);
+      renderReplay();
+      return;
+    }
+    if (k === "arrowright" || k === "d") {
+      e.preventDefault();
+      replayIdx = Math.min(snapshots.length - 1, replayIdx + 1);
+      renderReplay();
+      return;
+    }
+    if (k === "home") { replayIdx = 0; renderReplay(); return; }
+    if (k === "end")  { replayIdx = snapshots.length - 1; renderReplay(); return; }
+    if (k === "r") { await newGame(); return; }
+    return;
+  }
+
+  const dir = dirFromKey(e);
+  if (dir !== null) {
+    e.preventDefault();
+    const res = await post(`/move/${sid}`, { direction: dir, split: e.shiftKey });
+    if (res && res.ok && state) {
+      // Optimistically update cursor so UI feels responsive (corrected by next poll).
+      state.cursor = res.cursor;
+      render();
+    }
+    return;
+  }
+  if (e.key === "q") {
+    await post(`/clear_queue/${sid}`);
+    return;
+  }
+  if (e.key === "Backspace") {
+    e.preventDefault();
+    await post(`/pop_queue/${sid}`);
+    return;
+  }
+  if (e.key === "r") {
+    await newGame();
+    return;
+  }
+});
+
+canvas.addEventListener("click", async (e) => {
+  if (!sid || !state || replayMode) return;
+  const rect = canvas.getBoundingClientRect();
+  const c = Math.floor((e.clientX - rect.left) / cell);
+  const r = Math.floor((e.clientY - rect.top) / cell);
+  if (r < 0 || r >= state.map_height || c < 0 || c >= state.map_width) return;
+  await post(`/cursor/${sid}`, { r, c });
+});
+
+document.getElementById("restart").addEventListener("click", newGame);
+
+newGame();
+</script>
+</body>
+</html>
