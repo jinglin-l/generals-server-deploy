@@ -106,6 +106,7 @@ const COLORS = {
   moveModel: "#ff5555",
 };
 const PLAYER_COLORS = ["#3850e0", "#dc3030"];  // p1=you, p2=agi
+const DIR_DELTAS = [[-1, 0], [1, 0], [0, -1], [0, 1]];  // 0=up 1=down 2=left 3=right
 
 const canvas = document.getElementById("board");
 const ctx = canvas.getContext("2d");
@@ -115,8 +116,13 @@ canvas.addEventListener("click", () => canvas.focus());
 let sid = null;
 let state = null;
 let cell = 24;
-let pollTimer = null;
+let evtSource = null;
 let lastTurnSeen = -1;
+// Client-authoritative input state, updated instantly on keypress/click so the
+// UI feels responsive; sent to the server in the background. The server stays
+// authoritative for the board (troops/fog/stats), which arrives via SSE.
+let localCursor = null;
+let localQueue = [];   // entries: [[r, c], dir, is50]
 // Replay mode: populated when the game ends.
 let replayMode = false;
 let snapshots = null;
@@ -142,34 +148,58 @@ async function newGame() {
   snapshots = null;
   replayIdx = 0;
   replayResult = null;
+  if (evtSource) { evtSource.close(); evtSource = null; }
   const res = await post("/new");
   sid = res.session_id;
   state = res.state;
+  localCursor = state.cursor;
+  localQueue = [];
+  lastTurnSeen = state.turn;
   sizeCanvas();
-  render();
+  renderPlay();
   setStatus("new game");
-  if (pollTimer) clearInterval(pollTimer);
-  pollTimer = setInterval(poll, 200);
+  openStream();
 }
 
-async function poll() {
-  if (!sid || replayMode) return;
-  const s = await get(`/state/${sid}`);
-  if (!s) return;
-  state = s;
+function openStream() {
+  if (evtSource) evtSource.close();
+  evtSource = new EventSource(`/events/${sid}`);
+  evtSource.onmessage = (ev) => {
+    if (!sid || replayMode) return;
+    let s;
+    try { s = JSON.parse(ev.data); } catch { return; }
+    applyServerState(s);
+  };
+  // EventSource auto-reconnects on transient drops, which is what we want.
+}
+
+// Render in play mode, overlaying the client-authoritative cursor + queue on
+// top of whatever board the server last pushed.
+function renderPlay() {
+  if (state) { state.cursor = localCursor; state.queue = localQueue; }
   render();
-  if (s.result) {
-    clearInterval(pollTimer);
-    pollTimer = null;
-    // Give the final frame a moment, then flip to replay mode.
-    setTimeout(enterReplay, 700);
+}
+
+function applyServerState(s) {
+  // A tick advanced the game: the server consumed one queued move per turn, so
+  // drop the matching count from our optimistic queue to stay in sync.
+  if (s.turn > lastTurnSeen) {
+    for (let i = 0; i < s.turn - lastTurnSeen && localQueue.length; i++) localQueue.shift();
   }
   lastTurnSeen = s.turn;
+  state = s;
+  renderPlay();
+  if (s.result) {
+    if (evtSource) { evtSource.close(); evtSource = null; }
+    setStatus("game over");
+    setTimeout(enterReplay, 700);  // give the final frame a moment
+  }
 }
 
 async function enterReplay() {
   const data = await get(`/replay/${sid}`);
   if (!data || !data.snapshots || data.snapshots.length === 0) return;
+  if (evtSource) { evtSource.close(); evtSource = null; }
   replayMode = true;
   snapshots = data.snapshots;
   replayResult = data.result;
@@ -411,21 +441,37 @@ document.addEventListener("keydown", async (e) => {
   const dir = dirFromKey(e);
   if (dir !== null) {
     e.preventDefault();
-    const res = await post(`/move/${sid}`, { direction: dir, split: e.shiftKey });
-    if (res && res.ok && state) {
-      // Optimistically update cursor so UI feels responsive (corrected by next poll).
-      state.cursor = res.cursor;
-      render();
-    }
+    if (!localCursor || !state) return;
+    const [r, c] = localCursor;
+    const [dr, dc] = DIR_DELTAS[dir];
+    const nr = r + dr, nc = c + dc;
+    if (nr < 0 || nr >= state.map_height || nc < 0 || nc >= state.map_width) return;
+    // Optimistically queue the move + advance the cursor and render instantly;
+    // tell the server in the background (don't block on the round-trip). The
+    // server advances its own cursor identically, so the two stay in sync.
+    localQueue.push([[r, c], dir, e.shiftKey]);
+    localCursor = [nr, nc];
+    renderPlay();
+    post(`/move/${sid}`, { direction: dir, split: e.shiftKey }).catch(() => {});
     return;
   }
   if (e.key === "q") {
-    await post(`/clear_queue/${sid}`);
+    localQueue = [];
+    renderPlay();
+    post(`/clear_queue/${sid}`).catch(() => {});
     return;
   }
   if (e.key === "Backspace") {
     e.preventDefault();
-    await post(`/pop_queue/${sid}`);
+    const dropped = localQueue.pop();
+    if (dropped) {
+      // Step the cursor back to the dropped move's source and resync the
+      // server's cursor (its pop_queue doesn't move the cursor on its own).
+      localCursor = dropped[0];
+      post(`/cursor/${sid}`, { r: localCursor[0], c: localCursor[1] }).catch(() => {});
+    }
+    renderPlay();
+    post(`/pop_queue/${sid}`).catch(() => {});
     return;
   }
   if (e.key === "r") {
@@ -434,13 +480,15 @@ document.addEventListener("keydown", async (e) => {
   }
 });
 
-canvas.addEventListener("click", async (e) => {
+canvas.addEventListener("click", (e) => {
   if (!sid || !state || replayMode) return;
   const rect = canvas.getBoundingClientRect();
   const c = Math.floor((e.clientX - rect.left) / cell);
   const r = Math.floor((e.clientY - rect.top) / cell);
   if (r < 0 || r >= state.map_height || c < 0 || c >= state.map_width) return;
-  await post(`/cursor/${sid}`, { r, c });
+  localCursor = [r, c];
+  renderPlay();
+  post(`/cursor/${sid}`, { r, c }).catch(() => {});
 });
 
 document.getElementById("restart").addEventListener("click", newGame);

@@ -22,6 +22,7 @@ from typing import Optional
 import numpy as np
 import torch
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -191,6 +192,9 @@ class Session:
         # One no-fog snapshot per turn, for the post-game replay. index 0 is
         # the starting board (before any ticks).
         self.snapshots: list[dict] = [_snapshot(state, None, None)]
+        # Set by _tick whenever a new state is ready, so SSE subscribers can
+        # push it to the browser instead of being polled.
+        self.updated = asyncio.Event()
 
 
 sessions: dict[str, Session] = {}
@@ -261,6 +265,7 @@ def _tick(sess: Session) -> None:
     sess.last_model_move = model_move
     sess.result = game_result(state)
     sess.snapshots.append(_snapshot(state, human_move, model_move))
+    sess.updated.set()  # wake any SSE subscriber for this session
 
 
 def _pov_payload(sess: Session) -> dict:
@@ -352,6 +357,41 @@ async def get_state(sid: str):
         raise HTTPException(404, "session not found")
     sess.last_access = time.monotonic()
     return _pov_payload(sess)
+
+
+@app.get("/events/{sid}")
+async def events(sid: str):
+    """Server-Sent Events stream: pushes a fresh state on every tick, so the
+    browser never has to poll. A periodic comment keeps proxies from closing
+    the idle connection between ticks."""
+    if sessions.get(sid) is None:
+        raise HTTPException(404, "session not found")
+
+    async def gen():
+        sess = sessions.get(sid)
+        sess.last_access = time.monotonic()
+        yield f"data: {json.dumps(_pov_payload(sess))}\n\n"  # initial frame
+        while True:
+            sess = sessions.get(sid)
+            if sess is None:
+                break
+            try:
+                await asyncio.wait_for(sess.updated.wait(), timeout=15)
+                sess.updated.clear()
+            except asyncio.TimeoutError:
+                sess.last_access = time.monotonic()
+                yield ": ping\n\n"  # heartbeat
+                continue
+            sess.last_access = time.monotonic()
+            yield f"data: {json.dumps(_pov_payload(sess))}\n\n"
+            if sess.result is not None:
+                break  # game over; client closes the stream and enters replay
+
+    return StreamingResponse(
+        gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 class MoveIn(BaseModel):
