@@ -19,6 +19,7 @@ from collections import deque
 from pathlib import Path
 from typing import Optional
 
+import httpx
 import numpy as np
 import torch
 from fastapi import FastAPI, HTTPException
@@ -46,6 +47,10 @@ MODEL = 2
 DIR_DELTAS = [(-1, 0), (1, 0), (0, -1), (0, 1)]
 TICK_SECONDS = float(os.environ.get("TICK_SECONDS", "0.5"))
 IDLE_TIMEOUT = 600  # drop sessions idle for 10 minutes
+# HF Spaces pause a free Space after ~48h with no HTTP traffic; the next
+# request then pays a cold-start rebuild. We self-ping the Space's own public
+# URL on this interval so the idle timer never fires while the container runs.
+KEEPALIVE_SECONDS = float(os.environ.get("KEEPALIVE_SECONDS", "300"))
 
 
 # ── Game helpers (inlined from play.py to avoid the pygame dep) ──────────────
@@ -232,6 +237,31 @@ async def _startup():
     MODEL_OBJ, arch = load_model(ckpt, "conv", DEVICE)
     print(f"[generals-server] loaded {arch} from {ckpt} on {DEVICE}", flush=True)
     asyncio.create_task(_tick_loop())
+    asyncio.create_task(_keepalive_loop())
+
+
+async def _keepalive_loop():
+    """Ping our own public URL on an interval so HF's idle timer never fires.
+
+    HF injects the Space's external hostname as ``SPACE_HOST`` (e.g.
+    ``jinglinli-generals-io-demo.hf.space``). Hitting it over the public URL
+    counts as real traffic and resets the ~48h inactivity clock, so a running
+    container stays warm and browsers never hit a cold-start rebuild.
+    """
+    host = os.environ.get("SPACE_HOST")
+    if not host:
+        print("[keepalive] SPACE_HOST unset; self-ping disabled", flush=True)
+        return
+    url = f"https://{host}/healthz"
+    print(f"[keepalive] pinging {url} every {KEEPALIVE_SECONDS:.0f}s", flush=True)
+    async with httpx.AsyncClient(timeout=10) as client:
+        while True:
+            await asyncio.sleep(KEEPALIVE_SECONDS)
+            try:
+                r = await client.get(url)
+                print(f"[keepalive] {r.status_code}", flush=True)
+            except Exception as e:
+                print(f"[keepalive] ping failed: {e}", flush=True)
 
 
 async def _tick_loop():
@@ -451,6 +481,12 @@ async def pop_queue(sid: str):
     if sess.queue:
         sess.queue.pop()
     return {"ok": True, "queue_len": len(sess.queue)}
+
+
+@app.get("/healthz")
+async def healthz():
+    """Cheap liveness probe. Target of the self-ping keep-alive loop."""
+    return {"ok": True, "sessions": len(sessions)}
 
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
